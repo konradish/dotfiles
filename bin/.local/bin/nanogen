@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # nanogen - Generate an image with Gemini (Nano Banana Pro by default)
 # Usage: nanogen "prompt" [output.png]      echo "prompt" | nanogen - [output.png]
-# Env: NANOGEN_MODEL (default gemini-3-pro-image; nb2 = gemini-3.1-flash-image, nb2-lite),
+# Env: NANOGEN_MODEL (default gemini-3-pro-image; nb = gemini-nano-banana-2.1, nb2-lite),
 #      NANOGEN_SIZE (1K|2K|4K), NANOGEN_ASPECT (e.g. 16:9)
 #
 # Goes through `llm` with the llm-gemini-image plugin (~/src/llm-gemini-image), so every
@@ -24,12 +24,12 @@ ARGS=(-m "$MODEL" "$PROMPT" -o out "$(realpath -m "$OUTPUT")")
 [ -n "$NANOGEN_ASPECT" ] && ARGS+=(-o aspect "$NANOGEN_ASPECT")
 
 echo "Generating image..." >&2
-RESULT=$(uvx --with "$PLUGIN" llm "${ARGS[@]}")
+RESULT=$(uvx --with-editable "$PLUGIN" llm "${ARGS[@]}" < /dev/null)
 SAVED=$(echo "$RESULT" | sed -n 's/^Saved: //p' | head -1)
 echo "$RESULT" | grep -v '^Saved: ' | sed '/^$/d' >&2 || true
 echo "Saved: $SAVED" >&2
 
-BODY="[gemini spend] nanogen made 1 image with $MODEL: $SAVED. Tokens: llm logs -m $MODEL --usage (needs --with $PLUGIN)."
+BODY="[gemini spend] nanogen made 1 image with $MODEL: $SAVED. Tokens: llm logs -m $MODEL --usage (needs --with-editable $PLUGIN)."
 curl -s -f -m 5 "${CHAT_URL:-http://127.0.0.1:8772/call}" -H "Content-Type: application/json" \
   -d "$(jq -nc --arg b "$BODY" --arg f "${CHAT_FROM:-nanogen}" '{name:"chat__send", arguments:{from:$f, channel:"kairos", body:$b}}')" >/dev/null \
   || echo "WARNING: #kairos spend post failed; the call is still in llm logs" >&2
