@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# logout-sessions: get Claude Code sessions through a desktop logout.
+#
+#   logout-sessions save              before logout: snapshot every Claude session a logout will kill,
+#                                     and list the running commands that would die with them
+#   logout-sessions keep PID NAME     move a running job (PID and all its children) into its own
+#                                     systemd user scope NAME.scope, so the logout leaves it alone
+#   logout-sessions restore [FILE]    after login: reopen each saved session as a tab in the running
+#                                     QTerminal window (cy --resume). Sessions already running are skipped.
+#   logout-sessions list [FILE]       print a snapshot (default: the latest)
+#
+# What dies at logout: anything inside the desktop's app-*.service/scope units (QTerminal and every
+# process started from it, nohup and setsid included). What survives: user services and scopes of
+# their own (Linger=yes): tmux-spawn-*, run-*, heartbeat@kairos, discord-router, systemd-run jobs.
+#
+# Snapshots: ~/.local/state/logout-sessions/<date>-<time>.tsv (sessionId, cwd, title, status), latest.tsv -> newest.
+# Session facts come from ~/.claude/sessions/<pid>.json; titles from the transcript's ai-title line.
+# This file is in a PUBLIC dotfiles repo: no secrets, no hostnames.
+set -u
+
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/logout-sessions"
+SESS="$HOME/.claude/sessions"
+
+die() { echo "logout-sessions: $*" >&2; exit 1; }
+
+# Every live interactive Claude session: pid <TAB> sessionId <TAB> cwd <TAB> status <TAB> name
+live_sessions() {
+  local f pid
+  for f in "$SESS"/*.json; do
+    [ -e "$f" ] || continue
+    pid="$(basename "$f" .json)"
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    [ -r "/proc/$pid/cmdline" ] || continue
+    tr '\0' ' ' < "/proc/$pid/cmdline" | grep -q claude || continue
+    jq -r 'select(.kind == "interactive") | [.pid, .sessionId, .cwd, (.status // "?"), (.name // "")] | @tsv' "$f" 2>/dev/null
+  done
+}
+
+dies_at_logout() { grep -q '/app-' "/proc/$1/cgroup" 2>/dev/null; }
+
+title_of() {
+  local t
+  t="$(ls "$HOME"/.claude/projects/*/"$1".jsonl 2>/dev/null | head -1)"
+  [ -n "$t" ] && t="$(grep -o '"aiTitle":"[^"]*"' "$t" | tail -1 | cut -d'"' -f4)"
+  printf '%s' "${t:-${2:-(no title)}}"
+}
+
+# Commands a session's Bash tool is running right now: descendants of its shell children.
+# Skips this script's own shell so `save` doesn't report itself.
+running_commands() {
+  local claude="$1" sh kid
+  for sh in $(ps -o pid= --ppid "$claude"); do
+    case "$(ps -o comm= -p "$sh")" in zsh|bash|sh) ;; *) continue ;; esac
+    pstree -p "$sh" 2>/dev/null | grep -q "($$)" && continue
+    for kid in $(ps -o pid= --ppid "$sh"); do
+      dies_at_logout "$kid" || continue   # already kept in its own scope
+      ps -o pid=,etime=,args= -p "$kid" | cut -c1-140
+    done
+  done
+}
+
+cmd_save() {
+  mkdir -p "$STATE"
+  local out="$STATE/$(date +%Y-%m-%d-%H%M).tsv" pid sid cwd status title n=0 warn=0 survivors=""
+  : > "$out"
+  while IFS=$'\t' read -r pid sid cwd status name; do
+    title="$(title_of "$sid" "$name")"
+    if ! dies_at_logout "$pid"; then
+      survivors+="  $title ($sid) — survives on its own"$'\n'
+      continue
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$sid" "$cwd" "$title" "$status" >> "$out"
+    n=$((n + 1))
+    local cmds; cmds="$(running_commands "$pid")"
+    printf '%-6s %-45s %s\n' "$status" "$title" "$sid"
+    if [ -n "$cmds" ]; then
+      warn=1
+      echo "       running now, dies at logout unless kept (logout-sessions keep PID NAME):"
+      printf '%s\n' "$cmds" | sed 's/^/         /'
+    fi
+  done < <(live_sessions)
+  ln -sfn "$(basename "$out")" "$STATE/latest.tsv"
+  [ -n "$survivors" ] && { echo; echo "Left alone (own service or scope):"; printf '%s' "$survivors"; }
+  echo
+  echo "Saved $n session(s) to $out"
+  [ "$warn" = 1 ] && echo "Some sessions have commands running: finish them, or keep them, before logging out."
+  echo "After login: logout-sessions restore"
+}
+
+cmd_keep() {
+  local pid="${1:-}" name="${2:-}"
+  [[ "$pid" =~ ^[0-9]+$ ]] && [ -d "/proc/$pid" ] || die "keep: no running process $pid"
+  [[ "$name" =~ ^[A-Za-z0-9_.-]+$ ]] || die "keep: give a NAME of [A-Za-z0-9_.-]"
+  local pids; pids="$(pstree -p "$pid" | grep -o '([0-9]*)' | tr -d '()' | sort -un)"
+  # shellcheck disable=SC2086
+  busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager \
+    StartTransientUnit 'ssa(sv)a(sa(sv))' "$name.scope" fail 2 \
+    PIDs au "$(echo $pids | wc -w)" $pids Description s "kept through logout: $name" 0 >/dev/null \
+    || die "keep: systemd refused (name taken?)"
+  sleep 1
+  grep -q "/$name.scope" "/proc/$pid/cgroup" || die "keep: $pid is not in $name.scope"
+  echo "Moved $(echo $pids | wc -w) process(es) into $name.scope; a logout leaves them alone."
+  echo "Check: systemctl --user status $name.scope"
+}
+
+cmd_list() {
+  local f="${1:-$STATE/latest.tsv}"
+  [ -r "$f" ] || die "no snapshot at $f (run: logout-sessions save)"
+  echo "$(readlink -f "$f")"
+  awk -F'\t' '{ printf "  %-45s %s  (%s)\n", $3, $1, $2 }' "$f"
+}
+
+cmd_restore() {
+  local f="${1:-$STATE/latest.tsv}" svc win sid cwd title status running
+  [ -r "$f" ] || die "no snapshot at $f (run: logout-sessions save before the next logout)"
+  svc="$(gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+          --method org.freedesktop.DBus.ListNames | grep -o 'org\.lxqt\.QTerminal-[0-9]*' | head -1)"
+  [ -n "$svc" ] || die "no QTerminal on the session bus (open one first)"
+  # getActiveWindow comes back empty when QTerminal isn't focused; take the first window then.
+  win="$(gdbus call --session --dest "$svc" --object-path / --method org.lxqt.QTerminal.Process.getActiveWindow \
+          | grep -o '/windows/[0-9a-f]*')"
+  [ -n "$win" ] || win="$(gdbus call --session --dest "$svc" --object-path / \
+          --method org.lxqt.QTerminal.Process.getWindows | grep -o '/windows/[0-9a-f]*' | head -1)"
+  [ -n "$win" ] || die "$svc has no windows"
+  running="$(live_sessions | cut -f2)"
+  while IFS=$'\t' read -r sid cwd title status; do
+    if grep -qx "$sid" <<< "$running"; then echo "already running: $title"; continue; fi
+    [ -d "$cwd" ] || cwd="$HOME"
+    # No launcher file: zsh -ic 'cmd' NAME SID sets $1=SID. DISABLE_AUTO_UPDATE skips oh-my-zsh's prompt.
+    gdbus call --session --dest "$svc" --object-path "$win" --method org.lxqt.QTerminal.Window.newTab \
+      "{'workingDirectory': <'$cwd'>, 'shell': <['/usr/bin/env', 'DISABLE_AUTO_UPDATE=true', 'zsh', '-ic', '\$HOME/.local/bin/cy --resume \"\$1\"; exec zsh -i', 'cy', '$sid']>}" >/dev/null \
+      && echo "opened: $title" || echo "FAILED to open: $title ($sid)"
+    sleep 1
+  done < "$f"
+}
+
+case "${1:-}" in
+  save) cmd_save ;;
+  keep) shift; cmd_keep "$@" ;;
+  restore) shift; cmd_restore "$@" ;;
+  list) shift; cmd_list "$@" ;;
+  *) sed -n '2,19p' "$0"; exit 2 ;;
+esac
