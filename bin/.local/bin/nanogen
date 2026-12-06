@@ -1,99 +1,35 @@
 #!/usr/bin/env bash
-# nanogen - Generate images with Gemini 3 Pro (Nano Banana Pro)
-# Usage: nanogen "prompt" [output.png]
+# nanogen - Generate an image with Gemini (Nano Banana Pro by default)
+# Usage: nanogen "prompt" [output.png]      echo "prompt" | nanogen - [output.png]
+# Env: NANOGEN_MODEL (default gemini-3-pro-image; nb2 = gemini-3.1-flash-image, nb2-lite),
+#      NANOGEN_SIZE (1K|2K|4K), NANOGEN_ASPECT (e.g. 16:9)
 #
-# Examples:
-#   nanogen "A technical diagram showing microservices architecture"
-#   nanogen "Logo for a coffee shop called Bean There" logo.png
-#   echo "A sunset over mountains" | nanogen - landscape.png
-
+# Goes through `llm` with the llm-gemini-image plugin (~/src/llm-gemini-image), so every
+# call is in llm's logs.db (prompt, model, tokens, output path), and posts one
+# [gemini spend] line to #kairos on the chat bus. The extension follows the format Google
+# returns (PNG or JPEG).
 set -e
+PLUGIN="${LLM_GEMINI_IMAGE:-$HOME/src/llm-gemini-image}"
+MODEL="${NANOGEN_MODEL:-gemini-3-pro-image}"
 
-# Get API key from llm config
-GEMINI_KEY=$(cat ~/.config/io.datasette.llm/keys.json 2>/dev/null | jq -r '.gemini')
-
-if [ -z "$GEMINI_KEY" ] || [ "$GEMINI_KEY" = "null" ]; then
-    echo "Error: Gemini API key not found. Set it with: uvx --with llm-gemini llm keys set gemini" >&2
-    exit 1
+if [ "$1" = "-h" ] || [ "$1" = "--help" ] || [ -z "$1" ]; then
+    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+    [ -z "$1" ] && exit 1 || exit 0
 fi
+if [ "$1" = "-" ]; then PROMPT=$(cat); else PROMPT="$1"; fi
+OUTPUT="${2:-output.png}"
 
-# Handle help
-if [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
-    echo "Usage: nanogen \"prompt\" [output.png]"
-    echo "       echo \"prompt\" | nanogen - [output.png]"
-    echo ""
-    echo "Generate images with Gemini 3 Pro (Nano Banana Pro)"
-    echo ""
-    echo "Examples:"
-    echo "  nanogen \"A technical diagram showing microservices\""
-    echo "  nanogen \"Logo for a coffee shop\" logo.png"
-    echo "  echo \"A sunset\" | nanogen - landscape.png"
-    exit 0
-fi
+ARGS=(-m "$MODEL" "$PROMPT" -o out "$(realpath -m "$OUTPUT")")
+[ -n "$NANOGEN_SIZE" ] && ARGS+=(-o size "$NANOGEN_SIZE")
+[ -n "$NANOGEN_ASPECT" ] && ARGS+=(-o aspect "$NANOGEN_ASPECT")
 
-# Handle prompt from argument or stdin
-if [ "$1" = "-" ]; then
-    PROMPT=$(cat)
-    OUTPUT="${2:-output.png}"
-elif [ -z "$1" ]; then
-    echo "Usage: nanogen \"prompt\" [output.png]" >&2
-    echo "       echo \"prompt\" | nanogen - [output.png]" >&2
-    echo "       nanogen --help for more info" >&2
-    exit 1
-else
-    PROMPT="$1"
-    OUTPUT="${2:-output.png}"
-fi
-
-# Generate image
 echo "Generating image..." >&2
+RESULT=$(uvx --with "$PLUGIN" llm "${ARGS[@]}")
+SAVED=$(echo "$RESULT" | sed -n 's/^Saved: //p' | head -1)
+echo "$RESULT" | grep -v '^Saved: ' | sed '/^$/d' >&2 || true
+echo "Saved: $SAVED" >&2
 
-RESPONSE=$(curl -s "https://generativelanguage.googleapis.com/v1beta/models/gemini-3-pro-image-preview:generateContent?key=$GEMINI_KEY" \
-  -H "Content-Type: application/json" \
-  -d "{
-    \"contents\": [{
-      \"parts\": [{
-        \"text\": $(echo "$PROMPT" | jq -Rs .)
-      }]
-    }],
-    \"generationConfig\": {
-      \"responseModalities\": [\"IMAGE\", \"TEXT\"]
-    }
-  }")
-
-# Check for errors
-if echo "$RESPONSE" | jq -e '.error' > /dev/null 2>&1; then
-    echo "Error: $(echo "$RESPONSE" | jq -r '.error.message')" >&2
-    exit 1
-fi
-
-# Extract and save image
-IMAGE_DATA=$(echo "$RESPONSE" | jq -r '.candidates[0].content.parts[] | select(.inlineData) | .inlineData.data' 2>/dev/null)
-
-if [ -z "$IMAGE_DATA" ] || [ "$IMAGE_DATA" = "null" ]; then
-    # Maybe it returned text instead
-    TEXT=$(echo "$RESPONSE" | jq -r '.candidates[0].content.parts[] | select(.text) | .text' 2>/dev/null)
-    if [ -n "$TEXT" ] && [ "$TEXT" != "null" ]; then
-        echo "Model returned text instead of image:" >&2
-        echo "$TEXT" >&2
-    else
-        echo "Error: No image data in response" >&2
-        echo "$RESPONSE" | head -c 500 >&2
-    fi
-    exit 1
-fi
-
-echo "$IMAGE_DATA" | base64 -d > "$OUTPUT"
-echo "Saved: $OUTPUT" >&2
-
-# Spend trail: llm can't generate images, so this direct call logs itself instead.
-# One ledger line (with Google's usageMetadata) and one #kairos chat post per image.
-LEDGER="${GEMINI_SPEND_LEDGER:-$HOME/.local/share/gemini-spend/ledger.jsonl}"
-mkdir -p "$(dirname "$LEDGER")"
-USAGE=$(echo "$RESPONSE" | jq -c '.usageMetadata // {}')
-jq -nc --arg at "$(date -Iseconds)" --arg out "$(realpath "$OUTPUT")" --argjson usage "$USAGE" \
-  '{at:$at, tool:"nanogen", model:"gemini-3-pro-image-preview", out:$out, usage:$usage}' >> "$LEDGER"
-BODY="[gemini spend] nanogen made 1 image with gemini-3-pro-image-preview ($(echo "$USAGE" | jq -r '.candidatesTokenCount // "?"') output tokens): $(realpath "$OUTPUT"). Ledger: $LEDGER"
+BODY="[gemini spend] nanogen made 1 image with $MODEL: $SAVED. Tokens: llm logs -m $MODEL --usage (needs --with $PLUGIN)."
 curl -s -f -m 5 "${CHAT_URL:-http://127.0.0.1:8772/call}" -H "Content-Type: application/json" \
   -d "$(jq -nc --arg b "$BODY" --arg f "${CHAT_FROM:-nanogen}" '{name:"chat__send", arguments:{from:$f, channel:"kairos", body:$b}}')" >/dev/null \
-  || echo "WARNING: #kairos spend post failed; ledger still written" >&2
+  || echo "WARNING: #kairos spend post failed; the call is still in llm logs" >&2
